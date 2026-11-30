@@ -28,6 +28,9 @@ READY_INTERVAL = 5
 # Ingestion is async: the API accepts spans, a worker moves them to ClickHouse.
 SETTLE_ATTEMPTS = 30
 SETTLE_INTERVAL = 10
+# The worker writes in batches, so counts pause mid-stream; only a longer
+# standstill means something was dropped.
+STALL_POLLS = 6
 
 # (model, input cost per token, output cost per token). Stated on the spans, not
 # left to Langfuse's price table: totals then survive its updates and unknown models.
@@ -51,6 +54,17 @@ def load_apps() -> list[dict]:
         # A thumbs up/down ratio: the aggregate mean is the share of positives.
         app.setdefault("scoreValues", [0, 1])
     return apps
+
+
+def hex_id(bits: int) -> str:
+    """A hex id from the seeded generator, unlike uuid4: a reseed sends the same
+    ids, so Langfuse replaces its scores and its traces can be recognised."""
+    return f"{random.getrandbits(bits):0{bits // 4}x}"
+
+
+def uuid_id() -> str:
+    """As hex_id, in UUID form."""
+    return str(uuid.UUID(int=random.getrandbits(128), version=4))
 
 
 def iso(moment: datetime) -> str:
@@ -103,8 +117,8 @@ def build_spans(app: dict, now: datetime) -> tuple[list[dict], list[dict]]:
 
     for _ in range(app["traces"]):
         # Langfuse reuses the OTel trace id, so the scores below attach by it.
-        trace_id = uuid.uuid4().hex
-        root_span_id = uuid.uuid4().hex[:16]
+        trace_id = hex_id(128)
+        root_span_id = hex_id(64)
 
         # Headroom at both ends, or counts stop matching: a trace starting at
         # `now` would have children past toTimestamp, one at the far edge would
@@ -127,7 +141,7 @@ def build_spans(app: dict, now: datetime) -> tuple[list[dict], list[dict]]:
             generations.append(
                 {
                     "traceId": trace_id,
-                    "spanId": uuid.uuid4().hex[:16],
+                    "spanId": hex_id(64),
                     "parentSpanId": root_span_id,
                     "name": f"llm-call-{step + 1}",
                     "kind": 3,  # SPAN_KIND_CLIENT
@@ -135,8 +149,8 @@ def build_spans(app: dict, now: datetime) -> tuple[list[dict], list[dict]]:
                     "startTimeUnixNano": unix_nano(cursor),
                     "endTimeUnixNano": unix_nano(ended),
                     "attributes": [
-                        # Without this it lands as a plain span, uncounted by
-                        # the observations view.
+                        # Without this it lands as a plain span, with no model
+                        # or cost.
                         attribute("langfuse.observation.type", "generation"),
                         # On every span: the traceName column the plugin filters on.
                         attribute("langfuse.trace.name", app["traceName"]),
@@ -188,11 +202,11 @@ def build_spans(app: dict, now: datetime) -> tuple[list[dict], list[dict]]:
         if random.random() < 0.7:
             scores.append(
                 {
-                    "id": str(uuid.uuid4()),
+                    "id": uuid_id(),
                     "type": "score-create",
                     "timestamp": iso(cursor),
                     "body": {
-                        "id": str(uuid.uuid4()),
+                        "id": uuid_id(),
                         "traceId": trace_id,
                         "name": app["scoreName"],
                         "value": random.choice(app["scoreValues"]),
@@ -309,6 +323,22 @@ def row_count(rows: list[dict]) -> int:
     return int(rows[0].get("count_count") or 0) if rows else 0
 
 
+def trace_stored(trace_id: str, app: dict, now: datetime) -> bool:
+    """Whether Langfuse holds observations of this trace within the app's window.
+
+    Asked through the metrics API: in v4 events_only mode /api/public/traces
+    answers 404 for traces ingested over OTLP.
+    """
+    rows = metrics_query(
+        "observations",
+        [{"measure": "count", "aggregation": "count"}],
+        [{"column": "traceId", "operator": "=", "value": trace_id, "type": "string"}],
+        now - timedelta(hours=app["windowHours"]),
+        now,
+    )
+    return row_count(rows) > 0
+
+
 def counts(app: dict, now: datetime) -> tuple[int, int]:
     """Observation and score counts currently queryable for this app."""
     from_time = now - timedelta(hours=app["windowHours"])
@@ -341,6 +371,7 @@ def wait_for_ingestion(app: dict, now: datetime, expected: tuple[int, int]) -> b
     """
     want_observations, want_scores = expected
     previous = None
+    unchanged = 0
 
     for attempt in range(1, SETTLE_ATTEMPTS + 1):
         observations, scores = counts(app, now)
@@ -350,11 +381,20 @@ def wait_for_ingestion(app: dict, now: datetime, expected: tuple[int, int]) -> b
                 f"{scores} scores — complete",
                 flush=True,
             )
+            # Nothing is wanted when the spans were skipped.
+            if want_observations and (
+                observations > want_observations or scores > want_scores
+            ):
+                print(
+                    f"  {app['traceName']}: more than seeded; other data shares "
+                    "this trace name, e.g. an earlier seed's spans",
+                    flush=True,
+                )
             return True
 
-        # Stopped moving means ingestion is done and something is missing.
         current = (observations, scores)
-        if current == previous and attempt > 2:
+        unchanged = unchanged + 1 if current == previous else 0
+        if unchanged >= STALL_POLLS:
             print(
                 f"  {app['traceName']}: stalled at {observations}/{want_observations} "
                 f"observations, {scores}/{want_scores} scores",
@@ -434,16 +474,18 @@ def main() -> int:
 
     for app in apps:
         spans, scores = build_spans(app, now)
-        # Only generations are observations; the root span is the trace.
         generations = sum(1 for span in spans if "parentSpanId" in span)
 
-        # Measured before ingesting: on a reseed the rows already there would
-        # otherwise satisfy the target and the wait would return mid-stream.
+        # Resent scores replace the earlier ones, resent spans add a copy. The
+        # last span belongs to the last trace, sent in the final batch: stored,
+        # and still in the window, means an earlier run sent them all.
+        skip_spans = trace_stored(spans[-1]["traceId"], app, now)
+        # The root span lands as a SPAN observation too, so every span counts.
+        # Skipped spans leave nothing to wait for: the scores only replace
+        # stored ones, and those on traces gone from the window stay uncounted.
+        expected[app["traceName"]] = (0, 0) if skip_spans else (len(spans), len(scores))
+
         base_observations, base_scores = counts(app, now)
-        expected[app["traceName"]] = (
-            base_observations + generations,
-            base_scores + len(scores),
-        )
 
         print(
             f"\n{app['traceName']}: {len(spans)} spans ({generations} generations) "
@@ -452,9 +494,12 @@ def main() -> int:
         if base_observations or base_scores:
             print(
                 f"  already present: {base_observations} observations, "
-                f"{base_scores} scores — adding to them"
+                f"{base_scores} scores"
             )
-        ingest_spans(spans)
+        if skip_spans:
+            print("  spans stored by an earlier run; sending scores only")
+        else:
+            ingest_spans(spans)
         ingest_scores(scores)
 
     print("\nWaiting for ingestion to reach ClickHouse...")
