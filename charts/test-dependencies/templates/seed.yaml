@@ -81,7 +81,7 @@ template:
           - pip install --no-cache-dir --quiet --target /tmp/deps {{ .Values.seed.langfuse.requests | quote }} && python /seed/seed.py
         env:
           - {name: LANGFUSE_HOST, value: "http://langfuse-web:3000"}
-          # The pair LANGFUSE_INIT_PROJECT_* provisions (langfuse.langfuse.additionalEnv),
+          # The pair LANGFUSE_INIT_PROJECT_* provisions (values-dev.yaml's langfuse.langfuse.additionalEnv),
           # so the script writes to that project.
           - name: LANGFUSE_PUBLIC_KEY
             valueFrom: {secretKeyRef: {name: langfuse-init, key: public-key}}

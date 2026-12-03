@@ -132,6 +132,24 @@ clickhouse:
     limits: {memory: 2Gi}
 
 langfuse:
+  langfuse:
+    # Headless init: creates the org, project, key pair and sign-in user at first
+    # start, else they must be clicked together in the UI and the plugin config
+    # edited to match. PROJECT_ID appears in Langfuse's URLs, so the plugin uses
+    # it as project_id for deep links. Dev only: values.yaml sets no init env.
+    additionalEnv:
+      - {name: LANGFUSE_INIT_ORG_ID, value: naira-dev}
+      - {name: LANGFUSE_INIT_ORG_NAME, value: Naira Dev}
+      - {name: LANGFUSE_INIT_PROJECT_ID, value: naira-demo}
+      - {name: LANGFUSE_INIT_PROJECT_NAME, value: Naira Demo}
+      - name: LANGFUSE_INIT_PROJECT_PUBLIC_KEY
+        valueFrom: {secretKeyRef: {name: langfuse-init, key: public-key}}
+      - name: LANGFUSE_INIT_PROJECT_SECRET_KEY
+        valueFrom: {secretKeyRef: {name: langfuse-init, key: secret-key}}
+      - {name: LANGFUSE_INIT_USER_EMAIL, value: dev@naira.local}
+      - {name: LANGFUSE_INIT_USER_NAME, value: Naira Dev}
+      - name: LANGFUSE_INIT_USER_PASSWORD
+        valueFrom: {secretKeyRef: {name: langfuse-init, key: user-password}}
   # No postgresql block: Langfuse uses its database on Naira's server, like
   # litellm. Install naira first.
   redis:

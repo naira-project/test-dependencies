@@ -365,6 +365,10 @@ check "langfuse: no langfuse-init Secret by default" "" \
      | yq ea 'select(.kind == "Secret" and .metadata.name == "langfuse-init") | .metadata.name')"
 must_fail "langfuse: the init key pair is required" "secrets.langfuseInit.publicKey is required" \
   "${DEVLF[@]}" --set secrets.langfuseInit.publicKey=
+# Headless init is dev only: without values-dev.yaml no pod may read langfuse-init.
+check "langfuse: no headless init outside dev" "" \
+  "$(render "${LF[@]}" --set langfuse.redis.auth.password=x --set langfuse.s3.auth.rootPassword=x \
+     | yq ea 'select(.kind == "Deployment" and (.metadata.name | test("^langfuse-"))) | .spec.template.spec.containers[].env[] | select(.name | test("^LANGFUSE_INIT_")) | .name')"
 
 # demo apps: the nodes the langfuse plugin binds its metrics to.
 DEMO='[select(.kind == "Deployment" and (.metadata.name | test("^(triage|escalation)-agent$")))'
